@@ -79,6 +79,7 @@ from torch import nn
 
 from src.model import (
     N_CLASSES,
+    N_OPPONENT_CLASSES,
     N_PIECE_TYPES,
     N_SIDES,
     N_SQUARES,
@@ -110,11 +111,23 @@ class RegressiveConfig:
     dropout: float = 0.0
     history: int = DEFAULT_HISTORY
 
+    #: Size of the output softmax.  13 - empty, white's six, black's six - is
+    #: what fowhist-23105760 was trained with and stays the default so that its
+    #: checkpoint still loads; :data:`~src.model.N_OPPONENT_CLASSES` (7) is the
+    #: opponent-only head, which is all a model scored on hidden squares can
+    #: ever need.  It is an *architecture* field: changing it resizes ``head``.
+    n_classes: int = N_CLASSES
+
     def __post_init__(self):
         if self.d_model % self.n_heads:
             raise ValueError(f'{self.d_model} channels do not divide into {self.n_heads} heads')
         if self.history < 1:
             raise ValueError(f'history has to be at least the current ply, got {self.history}')
+        if self.n_classes not in (N_OPPONENT_CLASSES, N_CLASSES):
+            raise ValueError(
+                f'the head is either opponent-only ({N_OPPONENT_CLASSES}) or '
+                f'both sides ({N_CLASSES}), got {self.n_classes}'
+            )
 
     def to_dict(self):
         return asdict(self)
@@ -204,7 +217,7 @@ class Attention(nn.Module):
             persistent=False,
         )
 
-    def forward(self, x, causal=False):
+    def forward(self, x, causal=False, keep=None):
         rows, tokens, _ = x.shape
 
         qkv = self.qkv(x).view(rows, tokens, 3, self.n_heads, self.d_head)
@@ -217,9 +230,22 @@ class Attention(nn.Module):
             )
         else:
             scores = (query @ key.transpose(-1, -2)) * self.d_head ** -0.5
-            scores = scores.masked_fill(
-                ~self.causal_mask[:tokens, :tokens], float('-inf')
-            )
+            allowed = self.causal_mask[:tokens, :tokens]
+
+            # ``keep`` is (rows, tokens) and False on a padded ply.  Masking the
+            # *keys* hides the pad from every query; the pad's own row is left
+            # attending to itself so the softmax never sees an all -inf row and
+            # never produces a NaN that would poison the residual stream of the
+            # real plies through the feed-forward.  Padded outputs are discarded
+            # by the loss mask, so what they contain does not matter - only that
+            # it is finite.
+            if keep is not None:
+                allowed = allowed[None, None] & keep[:, None, None, :]
+                allowed = allowed | torch.eye(
+                    tokens, dtype=torch.bool, device=scores.device
+                )[None, None]
+
+            scores = scores.masked_fill(~allowed, float('-inf'))
 
             # Under autocast the scores are bf16; softmax is on torch's fp32
             # list, so the normalisation itself is not done in 8 bits.
@@ -254,10 +280,14 @@ class SpaceTimeBlock(nn.Module):
 
         self.drop = nn.Dropout(config.dropout)
 
-    def forward(self, x):
+    def forward(self, x, keep=None):
         batch, plies, squares, channels = x.shape
 
         # ---- across the 64 squares of each ply -------------------------
+        # No mask here, ever: padding is along *time*, and every padded slot is
+        # a whole 64-square board, so the space axis has nothing ragged to skip.
+        # This is what keeps scaled_dot_product_attention on its flash kernel -
+        # an explicit mask here is what asked for 16 GiB of backward workspace.
         folded = self.norm_space(x).reshape(batch * plies, squares, channels)
         x = x + self.drop(self.space(folded).view(batch, plies, squares, channels))
 
@@ -269,7 +299,17 @@ class SpaceTimeBlock(nn.Module):
         folded = self.norm_time(x).transpose(1, 2).contiguous()
         folded = folded.view(batch * squares, plies, channels)
 
-        attended = self.time(folded, causal=True).view(batch, squares, plies, channels)
+        # The time axis already materialises its own scores (see Attention), so
+        # a padding mask here is a masked_fill on a tensor that was going to be
+        # masked anyway, rather than a kernel change.  It costs nothing.
+        folded_keep = None
+        if keep is not None:
+            folded_keep = (
+                keep[:, None, :].expand(batch, squares, plies).reshape(batch * squares, plies)
+            )
+
+        attended = self.time(folded, causal=True, keep=folded_keep)
+        attended = attended.view(batch, squares, plies, channels)
         x = x + self.drop(attended.transpose(1, 2))
 
         # ---- and the feed-forward, per token ---------------------------
@@ -298,7 +338,7 @@ class RegressiveFogOfWar(nn.Module):
             SpaceTimeBlock(self.config) for _ in range(self.config.n_layers)
         )
         self.norm = nn.LayerNorm(self.config.d_model)
-        self.head = nn.Linear(self.config.d_model, N_CLASSES)
+        self.head = nn.Linear(self.config.d_model, self.config.n_classes)
 
         self.apply(self._init)
 
@@ -317,24 +357,48 @@ class RegressiveFogOfWar(nn.Module):
         elif isinstance(module, nn.Embedding):
             nn.init.normal_(module.weight, std=0.02)
 
-    def forward(self, piece, side, visibility):
-        '''``(batch, T, 64, 13)`` logits - one belief per ply in the window.'''
+    def forward(self, piece, side, visibility, keep=None):
+        '''``(batch, T, 64, n_classes)`` logits - one belief per ply.
+
+        ``keep`` is an optional ``(batch, T)`` bool, False on a ply that is
+        padding rather than a real observation - see
+        :func:`~src.history.pad_windows`.  Leaving it ``None`` is the old
+        behaviour and the right thing when every slot is real.
+        '''
         x = self.encoder(piece, side, visibility)
 
         for block in self.blocks:
-            x = block(x)
+            x = block(x, keep=keep)
 
         return self.head(self.norm(x))
 
     @torch.no_grad()
-    def predict(self, piece, side, visibility):
-        '''``(batch, 64, 13)`` probabilities for the newest ply, softmaxed.
+    def predict(self, piece, side, visibility, keep=None):
+        '''``(batch, 64, n_classes)`` probabilities for the newest ply.
 
         The older plies are dropped here: they are a training signal, not an
         answer anyone asked for.  Read the whole window with :meth:`forward`.
         '''
         self.eval()
-        return F.softmax(self.forward(piece, side, visibility)[:, -1].float(), dim=-1)
+        return F.softmax(
+            self.forward(piece, side, visibility, keep)[:, -1].float(), dim=-1
+        )
+
+    @torch.no_grad()
+    def log_probs(self, piece, side, visibility, keep=None):
+        '''``(batch, 64, n_classes)`` *log* probabilities for the newest ply.
+
+        What the constrained sampler wants: Hungarian assignment maximises a sum
+        of log-probabilities, and Gumbel noise is added to log-probabilities, so
+        handing back probabilities only to have them logged again loses the
+        precision of the small ones - which are exactly the entries an argmax
+        over a noisy assignment turns on.  Computed in fp32 whatever the
+        autocast context, for the same reason.
+        '''
+        self.eval()
+        return F.log_softmax(
+            self.forward(piece, side, visibility, keep)[:, -1].float(), dim=-1
+        )
 
 
 def parameter_count(model):

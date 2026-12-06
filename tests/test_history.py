@@ -88,17 +88,21 @@ def windows():
         pool_shards=1, seed=0, passes=1,
     )
 
-    return torch.cat([view for view, _, _ in dataset]).numpy()
+    return torch.cat([batch['view'] for batch in dataset]).numpy()
 
 
 def test_flatten_games_marks_game_starts():
     '''``start`` points at ply 0 of the game each position belongs to.'''
     boards = labelled_boards(LENGTHS)
-    view, _, _, start = flatten_games(as_shard(boards, LENGTHS))
+    view, _, _, start, ply = flatten_games(as_shard(boards, LENGTHS))
 
     assert len(view) == sum(LENGTHS)                      # padding dropped
     assert view[start, PLY[0], PLY[1]].max() == 0         # every start is a ply 0
     assert np.array_equal(view[:, *GAME], view[start][:, *GAME])
+
+    # `ply` counts plies *played*, so it is the board's own index plus one.
+    assert np.array_equal(ply, view[:, PLY[0], PLY[1]].astype(np.int16) + 1)
+    assert ply.min() == 1
 
 
 def test_a_window_never_leaves_its_game(windows):
@@ -203,14 +207,16 @@ def test_encode_histories_describes_every_ply():
     loader = histories_loader(pp.ShardSubset(cache, [0]), 256, HISTORY, workers=0,
                               pool_shards=1, seed=0, passes=1, pin_memory=False)
 
-    view, truth, en_passant = next(iter(loader))
+    batch = next(iter(loader))
+    view, truth, en_passant = batch['view'], batch['truth'], batch['en_passant']
     fields = encode_histories(view, truth, en_passant)
 
-    for name in ('piece', 'side', 'visibility', 'target', 'hidden'):
+    for name in ('piece', 'side', 'visibility', 'target', 'opponent', 'hidden'):
         assert fields[name].shape == (256, HISTORY, 64), name
 
     alone = pp.encode_batch(truth[:, -1], truth[:, -1], en_passant[:, -1])
     assert torch.equal(fields['target'][:, -1], alone['target'])
+    assert torch.equal(fields['opponent'][:, -1], alone['opponent'])
     assert torch.equal(fields['hidden'][:, -1], alone['hidden'])
 
 
@@ -221,7 +227,8 @@ def test_every_ply_in_a_window_is_a_position_that_was_played():
     loader = histories_loader(pp.ShardSubset(cache, [0]), 256, HISTORY, workers=0,
                               pool_shards=1, seed=0, passes=1, pin_memory=False)
 
-    view, truth, en_passant = next(iter(loader))
+    batch = next(iter(loader))
+    view, truth, en_passant = batch['view'], batch['truth'], batch['en_passant']
 
     wrong = pp.check_consistency(
         view.reshape(-1, 8, 8), truth.reshape(-1, 8, 8), en_passant.reshape(-1)

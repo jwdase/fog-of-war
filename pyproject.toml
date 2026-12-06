@@ -16,6 +16,8 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "onnx>=1.23.2",
+    "onnxruntime>=1.32.0",
     "pytest>=9.1.1",
 ]
 
@@ -23,3 +25,9 @@ dev = [
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-ra --strict-markers"
+markers = [
+    # Spawns real torchrun ranks, so tens of seconds each rather than
+    # milliseconds.  They are not deselected by default: the bug they cover
+    # cost an hour of two idle H100s and is invisible to every cheaper test.
+    "slow: spawns torchrun subprocesses",
+]
