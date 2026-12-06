@@ -188,19 +188,36 @@ class ShardBytes:
 # Shard to positions
 # --------------------------------------------------------------------------
 
-def ep_columns(true_boards):
-    '''``(games, plies)`` int8: the file black has just double-pushed on, else -1.
+def ep_columns(true_boards, mover_parity=1):
+    """``(games, plies)`` int8: the file the opponent just double-pushed on, else -1.
 
-    The one thing a board array cannot say and white's vision depends on.  A
-    white pawn on the fifth rank sees the square *behind* an adjacent pawn that
-    has just come past it - the en passant capture is a pseudo-legal move, so
-    ``ChessState`` counts that square as seen - and nothing in the position
-    itself records that the push was the move just played.
+    The one thing a board array cannot say and the observer's vision depends on.
+    An observing pawn on the fifth rank sees the square *behind* an adjacent
+    enemy pawn that has just come past it - the en passant capture is a
+    pseudo-legal move, so ``ChessState`` counts that square as seen - and
+    nothing in the position itself records that the push was the move just
+    played.
 
-    It can be read off two consecutive boards instead: a black pawn that was on
-    rank 7 and is now on rank 5 with rank 7 vacated has just double-pushed.
-    Only on black's plies, which are the odd ones, since white moves first.
-    '''
+    It can be read off two consecutive boards instead: an enemy pawn that was on
+    its own second rank (row 1 here) and is now on row 3, with row 1 vacated,
+    has just double-pushed.
+
+    ``mover_parity`` is which board indices the *opponent* just moved into.
+    ``src/data.py`` records a board after every ply and does not record the
+    starting position, so board ``k`` is the position after ``k + 1`` plies and
+    the opponent has just moved when ``k + 1`` is even, i.e. ``k`` odd - which is
+    the ``1`` the white-perspective default means.  Canonicalised black samples
+    (see :func:`canonicalise`) keep their original board indices but their
+    opponent moves first, so they want ``0``.
+
+    The filter is close to redundant - measured over 4,000 games, the push
+    pattern fires on *zero* boards at the wrong parity - but it is the only
+    guard against a false positive built from two different pawns, one leaving
+    row 1 while another arrives on row 3, so it is kept.
+
+    Note this function takes the board in the observer's canonical convention:
+    the observer negative, the opponent positive.
+    """
     n_games, n_plies = true_boards.shape[:2]
     columns = np.full((n_games, n_plies), -1, dtype=np.int8)
 
@@ -215,11 +232,89 @@ def ep_columns(true_boards):
         & (after[:, :, 1, :] == game.EMPTY_SQUARE)
         & (before[:, :, 3, :] == game.EMPTY_SQUARE)
     )
-    pushed &= (np.arange(1, n_plies) % 2 == 1)[None, :, None]
+    pushed &= (np.arange(1, n_plies) % 2 == mover_parity)[None, :, None]
 
     columns[:, 1:] = np.where(pushed.any(2), pushed.argmax(2), -1)
 
     return columns
+
+
+# --------------------------------------------------------------------------
+# Whose point of view
+# --------------------------------------------------------------------------
+
+#: Which board index the opponent has just moved into, per perspective.  See
+#: :func:`ep_columns` for where the parity comes from.
+OPPONENT_PARITY = {'white': 1, 'black': 0}
+
+
+def canonicalise(board):
+    """A black-perspective board as a white-perspective one: flip ranks, swap colours.
+
+    Everything downstream of here - :func:`visibility_mask`, :func:`ep_columns`,
+    the sign convention in :func:`encode_batch`, the opponent-class target in
+    ``src/hidden.py`` - is written for an observer that ``src/game.py`` records
+    as *negative* and whose pawns advance towards row 0.  Rather than teach each
+    of them about colour, a black sample is rewritten into those coordinates
+    once, here, and they all work unchanged.
+
+    The transform is ``-board[..., ::-1, :]``: reverse the rank axis, negate the
+    piece codes.  Two things about it are worth being explicit:
+
+    *Ranks only, never files.*  A vertical flip is the actual symmetry of chess.
+    Mirroring files as well would send the queenside to the kingside, and
+    castling is not symmetric under that - the a-file rook is a different piece
+    from the h-file rook.
+
+    *The starting position is a fixed point.*  Flip and negate it and you get it
+    back, because the two armies are mirror images.  That is what lets
+    :data:`START_BOARD` pad the early plies of either perspective with no
+    per-colour special case - see :func:`src.history.pad_windows`.
+
+    Verified rather than argued: canonicalised black boards satisfy
+    ``truth * visibility_mask(truth) == view`` exactly, which is the invariant
+    :func:`check_consistency` asserts, and ``tests/test_perspective.py`` checks
+    the mask square for square against ``ChessState.visible_mask(game.BLACK)``.
+    The invariant alone is *not* sufficient, because the en passant square is
+    empty either way and so is invisible to it; the oracle test is what covers
+    that.
+    """
+    return (-board[..., ::-1, :]).copy()
+
+
+#: The position before anyone has moved, in ``src/game.py``'s convention: row 0
+#: is rank 8, the observer is negative.  ``src/data.py`` records a board after
+#: every ply and so never records this one, which is why it is written out here
+#: rather than read from a shard.
+START_BOARD = np.array([
+    [4, 3, 2, 5, 6, 2, 3, 4],
+    [1, 1, 1, 1, 1, 1, 1, 1],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0],
+    [-1, -1, -1, -1, -1, -1, -1, -1],
+    [-4, -3, -2, -5, -6, -2, -3, -4],
+], dtype=np.int8)
+
+
+def _start_view():
+    """What the observer sees of :data:`START_BOARD`, as a shard would record it.
+
+    Derived from :func:`visibility_mask` rather than written out, so that a pad
+    slot satisfies ``truth * mask == view`` by construction.  That matters more
+    than it looks: ``src/train_regressive.py`` runs :func:`check_consistency`
+    over the first validation batches of every run, so a pad slot that broke the
+    invariant would abort the job rather than quietly skew a metric.
+    """
+    board = torch.from_numpy(START_BOARD).reshape(1, 8, 8)
+    mask = visibility_mask(board, None)
+
+    return torch.where(mask, board, torch.zeros_like(board)).reshape(8, 8).numpy()
+
+
+#: One board, built once at import: what a pad slot's ``view`` has to be.
+START_VIEW = None                                          # filled in below
 
 
 def flatten_plies(shard):
@@ -511,6 +606,16 @@ def encode_batch(view, truth, en_passant):
     ``(batch, 64)`` inputs - together with the ``target`` class per square and
     the ``hidden`` mask the interesting metrics are computed over.
 
+    ``target`` is the 13-way class - empty, the observer's six, the opponent's
+    six - and ``opponent`` is the 7-way one the opponent-only head is trained
+    against.  The second is a clamp rather than a lookup, and that is the whole
+    argument for the 7-way head: in canonical coordinates the observer is
+    negative and the opponent positive, so ``max(truth, 0)`` *is* the class.
+    Empty and the observer's own pieces both fall to 0, which would be wrong if
+    anything ever asked about them - nothing does, because the loss and every
+    metric are computed over ``hidden``, and a hidden square never holds one of
+    the observer's own pieces.  See :data:`~src.model.N_OPPONENT_CLASSES`.
+
     Takes the int8 boards already on the device they are wanted on - the work is
     indexing and a ray-march, both far cheaper on a GPU than on a worker
     process, and int8 is eight times less to send across the bus than the int64
@@ -523,11 +628,14 @@ def encode_batch(view, truth, en_passant):
     codes = view.reshape(-1, N_SQUARES).long()
     visible = visibility_mask(truth, en_passant).reshape(-1, N_SQUARES)
 
+    signed = truth.reshape(-1, N_SQUARES).long()
+
     return {
         'piece': codes.abs(),
         'side': sides[codes + 6],
         'visibility': torch.where(visible, VISIBLE, HIDDEN),
-        'target': classes[truth.reshape(-1, N_SQUARES).long() + 6],
+        'target': classes[signed + 6],
+        'opponent': signed.clamp(min=0),
         'hidden': ~visible,
     }
 
@@ -543,3 +651,9 @@ def check_consistency(view, truth, en_passant):
     blanked = torch.where(mask, truth.reshape(-1, 8, 8), torch.zeros_like(truth))
 
     return int((blanked != view.reshape(-1, 8, 8)).sum())
+
+
+# ``_start_view`` needs :func:`visibility_mask`, which is defined below it, so
+# the constant is bound here at the foot of the module rather than beside the
+# function.  One 8x8 board through the ray-march: the cost is not measurable.
+START_VIEW = _start_view()

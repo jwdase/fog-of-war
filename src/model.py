@@ -92,6 +92,31 @@ CLASS_NAMES = (
 )
 
 
+#: The 7 things a *hidden* square can be, for the opponent-only head.  White's
+#: own pieces are never hidden - a player computing its own legal moves can see
+#: everything it owns - so the six own-piece classes of :data:`CLASS_NAMES` are
+#: dead weight in a model that only ever answers about hidden squares.  Measured
+#: on fowhist-23105760's validation set: of 566,868 hidden squares holding a
+#: piece, *zero* held one of the observer's own.
+#:
+#: The class index is the ``src/game.py`` piece code itself, which is what makes
+#: the relabelling free: in canonical coordinates the observer is negative and
+#: the opponent positive, so a hidden square's target is its board value.
+N_OPPONENT_CLASSES = 7
+OPPONENT_CLASS_EMPTY = 0
+
+#: Lower case, deliberately: these are the same six names ``CLASS_NAMES`` gives
+#: black, so ``recall_q`` in a 7-class ``val.csv`` and ``recall_q`` in
+#: ``logs/fowhist-23105760/val.csv`` are the same number about the same pieces.
+OPPONENT_CLASS_NAMES = ('.', 'p', 'b', 'n', 'r', 'q', 'k')
+
+#: 13-way class -> 7-way class, for scoring a 13-way checkpoint in the 7-class
+#: format.  ``-1`` marks a class the 7-way head cannot express, which is exactly
+#: the observer's own six; they are masked out and the rest renormalised.  See
+#: ``src/eval_hidden.py``.
+OPPONENT_FROM_CLASS = (0,) + (-1,) * 6 + (1, 2, 3, 4, 5, 6)
+
+
 def class_index(piece, side):
     '''The output class for ``piece`` (a ``src/game.py`` code) held by ``side``.
 

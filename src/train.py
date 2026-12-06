@@ -184,7 +184,13 @@ class RunLog:
     '''The ``logs/<run>/`` directory and everything written into it.'''
 
     def __init__(self, args):
-        stamp = os.environ.get('SLURM_JOB_ID') or time.strftime('%Y%m%d-%H%M%S')
+        # ``--run-id`` is what lets one *run* outlive one *allocation*: SLURM
+        # keeps the job id across `scontrol requeue`, so the default is right
+        # for a requeued job, but a run chained with --dependency gets a new
+        # job id and still has to append to the same directory.
+        stamp = (getattr(args, 'run_id', None)
+                 or os.environ.get('SLURM_JOB_ID')
+                 or time.strftime('%Y%m%d-%H%M%S'))
         self.directory = Path(args.log_dir) / f'{args.name}-{stamp}'
         self.checkpoints = self.directory / 'checkpoints'
         self.checkpoints.mkdir(parents=True, exist_ok=True)
@@ -208,10 +214,40 @@ class RunLog:
         (self.directory / name).write_text(json.dumps(payload, indent=2, default=str))
 
     def row(self, name, record):
-        '''Append one record to ``<name>.csv``, writing the header the first time.'''
+        """Append one record to ``<name>.csv``, writing the header the first time.
+
+        The columns come from the first record of *this process*, which is fine
+        for one allocation and not fine for a run that spans many: a resume
+        after a new metric is added would append rows in the new order under
+        the old header, and every column after the insertion point would be
+        silently misattributed.  Nothing raises - ``DictWriter`` is given the
+        record's own keys, so there are no extras to complain about - and the
+        file still parses.
+
+        So the existing header is read and compared.  On a mismatch the old
+        file is moved aside and a new one started, which keeps both internally
+        consistent and leaves the old numbers readable, rather than producing
+        one file that is quietly wrong about half of them.
+        """
         if name not in self._writers:
-            handle = open(self.directory / f'{name}.csv', 'a', newline='')
-            writer = csv.DictWriter(handle, fieldnames=list(record))
+            path = self.directory / f'{name}.csv'
+            fields = list(record)
+
+            if path.exists() and path.stat().st_size:
+                with open(path, newline='') as handle:
+                    header = next(csv.reader(handle), [])
+
+                if header and header != fields:
+                    spare = self._spare(path)
+                    path.rename(spare)
+                    self.log.warning(
+                        f'{path.name}: the columns have changed since this run '
+                        f'last wrote ({len(header)} -> {len(fields)}); moved the '
+                        f'old rows to {spare.name} and started a new file'
+                    )
+
+            handle = open(path, 'a', newline='')
+            writer = csv.DictWriter(handle, fieldnames=fields)
 
             if handle.tell() == 0:
                 writer.writeheader()
@@ -221,6 +257,16 @@ class RunLog:
         handle, writer = self._writers[name]
         writer.writerow(record)
         handle.flush()
+
+    @staticmethod
+    def _spare(path):
+        '''``<name>.csv.0``, or the next free number.'''
+        index = 0
+        while True:
+            candidate = path.with_name(f'{path.name}.{index}')
+            if not candidate.exists():
+                return candidate
+            index += 1
 
     def close(self):
         for handle, _ in self._writers.values():

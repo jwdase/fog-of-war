@@ -221,3 +221,7 @@ __marimo__/
 
 # Slurm job logs
 logs/
+
+# Core dumps. A deadlocked DDP rank aborted by the NCCL watchdog leaves a
+# ~14 GB dump each, which is most of a HOME quota for two ranks.
+core.*
